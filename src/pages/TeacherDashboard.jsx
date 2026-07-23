@@ -10,6 +10,7 @@ export default function TeacherDashboard() {
   const tabs = [
     ['components','📋 โครงสร้างคะแนน'],
     ['grade',     '✏️ ให้คะแนน'],
+    ['clo',       '📝 จัดการ CLO'],
     ['students',  '👥 นักศึกษา'],
     ['import',    '📥 Import'],
   ]
@@ -44,6 +45,7 @@ export default function TeacherDashboard() {
         <div style={{ flex:1, minWidth:0 }}>
           {tab==='components' && <ComponentsTab/>}
           {tab==='grade'      && <GradeTab/>}
+          {tab==='clo'        && <CloManagementTab/>}
           {tab==='students'   && <StudentsTab/>}
           {tab==='import'     && <ImportTab/>}
         </div>
@@ -53,18 +55,36 @@ export default function TeacherDashboard() {
 }
 
 // ── Semester Picker ────────────────────────────────────────────
+// s = { semester, semester_no, academic_year, year_level } หรือ string fallback
+const fmtSem = s => {
+  if (s && typeof s === 'object') {
+    const yr  = s.year_level   ? `ปี ${s.year_level} ` : ''
+    const sem = s.semester_no  ? `เทอม ${s.semester_no} ` : ''
+    const ay  = s.academic_year ? `ปีการศึกษา ${s.academic_year}` : s.semester || ''
+    return `${yr}${sem}${ay}`.trim()
+  }
+  const m = String(s || '').match(/^(\d+)\/(\d+)$/)
+  return m ? `เทอม ${m[1]} ปีการศึกษา ${m[2]}` : (s || '')
+}
+
 function SemesterPicker({ value, onChange }) {
-  const [list, setList]   = useState([])
+  const [list, setList]   = useState([])   // array of { semester, year_level, semester_no, academic_year }
   const [custom, setCustom] = useState(false)
   useEffect(() => {
     api.get('/curriculum/teacher/semesters').then(setList).catch(() => {})
   }, [])
+
+  // หา object ที่ตรงกับ value ปัจจุบัน (เพื่อแสดง label)
+  const selected = list.find(s => s.semester === value)
+
   return (
     <div style={{ display:'flex', gap:6, alignItems:'center' }}>
       {!custom
         ? <select style={sel2} value={value} onChange={e => onChange(e.target.value)}>
             <option value="">-- เลือกเทอม --</option>
-            {list.map(s => <option key={s} value={s}>{s}</option>)}
+            {list.map(s => (
+              <option key={s.semester} value={s.semester}>{fmtSem(s)}</option>
+            ))}
           </select>
         : <input style={sel2} placeholder="เช่น 1/2568" value={value}
             onChange={e => onChange(e.target.value)}/>}
@@ -115,6 +135,9 @@ function ComponentsTab() {
 
   const save = async () => {
     if (!form.title || !form.max_score) { setMsg('กรอกชื่อและคะแนนเต็ม'); return }
+    const editingMax = editing ? (items.find(i=>i.component_id===editing)?.max_score||0) : 0
+    const newTotal = totalMax - Number(editingMax) + Number(form.max_score)
+    if (newTotal > 100) { setMsg(`ไม่สามารถบันทึกได้ — คะแนนรวมจะเป็น ${newTotal} คะแนน (เกิน 100)`); return }
     setMsg('')
     try {
       const body = {
@@ -488,96 +511,450 @@ function GradeTab() {
 // ── 3. Students Tab ─────────────────────────────────────────────
 function StudentsTab() {
   const [students, setStudents] = useState([])
-  const [sel, setSel]           = useState(null)
-  const [ploData, setPloData]   = useState(null)
-  const [cloCourse, setCloCourse] = useState(null)
   const [loading, setLoading]   = useState(true)
-  const [mode, setMode]         = useState('plo')
+  // Filters
+  const [filterSem, setFilterSem]       = useState('')
+  const [filterYear, setFilterYear]     = useState('')
+  const [filterCurr, setFilterCurr]     = useState('')
+  // Detail view
+  const [selStudent, setSelStudent]     = useState(null)
+  const [selCourse, setSelCourse]       = useState(null)
+  const [cloData, setCloData]           = useState(null)
+  const [cloLoading, setCloLoading]     = useState(false)
 
   useEffect(() => {
-    api.get('/plo/overview').then(setStudents).catch(console.error).finally(() => setLoading(false))
+    // แสดงเฉพาะนักศึกษาที่ลงวิชาที่อาจารย์สอน
+    api.get('/plo/teacher/students')
+      .then(setStudents)
+      .catch(() => api.get('/plo/overview').then(setStudents).catch(console.error))
+      .finally(() => setLoading(false))
   }, [])
-  const view = async stid => {
-    setSel(stid); setPloData(null); setCloCourse(null); setMode('plo')
-    const d = await api.get(`/plo/student/${stid}`)
-    setPloData(d)
+
+  // unique values for filter dropdowns
+  const curricula  = [...new Set(students.map(s => s.cud_name).filter(Boolean))]
+  const intakeYears = [...new Set(students.map(s => s.intake_year).filter(Boolean))].sort()
+
+  const filtered = students.filter(s =>
+    (!filterYear || String(s.intake_year) === String(filterYear)) &&
+    (!filterCurr || s.cud_name === filterCurr)
+  )
+
+  // load CLO data when student + course selected
+  const loadClo = async (stid, course_id) => {
+    setSelCourse(course_id); setCloData(null); setCloLoading(true)
+    try {
+      const qs = new URLSearchParams({ stid })
+      if (filterSem) qs.append('semester', filterSem)
+      const [scores, meta] = await Promise.all([
+        api.get(`/assessment/clo-scores/${course_id}?${qs}`),
+        api.get(`/curriculum/courses/${course_id}/clo`)
+      ])
+      // build cloMap: clo_id → { cc_id, clo_detail }
+      const cloMap = {}
+      for (const c of meta) cloMap[c.clo_id] = { cc_id: c.cc_id, clo_detail: c.clo_detail }
+      setCloData({ ...scores, cloMap })
+    } catch (e) { console.error(e) }
+    setCloLoading(false)
+  }
+
+  // view student → fetch their registered courses (not just those with CLO scores)
+  const [studentCourses, setStudentCourses] = useState([])
+  const viewStudent = async s => {
+    setSelStudent(s); setSelCourse(null); setCloData(null); setStudentCourses([])
+    const d = await api.get(`/plo/student/${s.stid}`)
+    // ใช้ register data แทน clo (ซึ่งอาจจะยังไม่มีคะแนน)
+    const byCourse = {}
+    for (const r of (d.register || [])) {
+      if (!byCourse[r.course_id]) byCourse[r.course_id] = { course_id:r.course_id, course_name:r.course_name }
+    }
+    // เพิ่ม course จาก clo ด้วย (กรณีมีคะแนนแต่ไม่ได้ลงทะเบียน)
+    for (const c of (d.clo || [])) {
+      if (!byCourse[c.course_id]) byCourse[c.course_id] = { course_id:c.course_id, course_name:c.course_name }
+    }
+    setStudentCourses(Object.values(byCourse))
   }
 
   if (loading) return <Spin/>
-  if (sel && ploData) {
-    const { student, plo, clo } = ploData
-    const byCourse = clo.reduce((acc,c) => {
-      if (!acc[c.course_id]) acc[c.course_id]={course_id:c.course_id,course_name:c.course_name}
-      return acc
-    }, {})
+
+  // ── Detail view ──
+  if (selStudent) {
     return (
       <div>
-        <button onClick={() => { setSel(null); setPloData(null) }} style={backBtn}>← กลับ</button>
-        <Card title={`${student.st_name} (${student.stid}) — ${student.curriculum_name}`}>
-          <div style={{ display:'flex', gap:4, marginBottom:14 }}>
-            {[['plo','PLO รวม'],['clo','CLO รายวิชา']].map(([k,l]) => (
-              <button key={k} onClick={() => setMode(k)}
+        <button onClick={() => { setSelStudent(null); setSelCourse(null); setCloData(null) }}
+          style={backBtn}>← กลับรายชื่อ</button>
+
+        <Card title={`${selStudent.st_name} (${selStudent.stid})${selStudent.cud_name ? ` — ${selStudent.cud_name}` : ''}`}>
+          {/* Semester filter for CLO scores */}
+          <div style={{ display:'flex', gap:10, alignItems:'center', marginBottom:14, flexWrap:'wrap' }}>
+            <span style={{ fontSize:12, color:'#888' }}>ดูคะแนนเทอม:</span>
+            <div style={{ minWidth:260 }}>
+              <SemesterPicker value={filterSem} onChange={v => { setFilterSem(v); setCloData(null) }}/>
+            </div>
+            {filterSem && <span style={{ fontSize:12, color:'#4a6741' }}>({fmtSem(filterSem) || filterSem})</span>}
+          </div>
+
+          {/* Course tabs */}
+          <div style={{ fontSize:12, color:'#888', marginBottom:6 }}>เลือกวิชา</div>
+          <div style={{ display:'flex', flexWrap:'wrap', gap:6, marginBottom:14 }}>
+            {studentCourses.map(c => (
+              <button key={c.course_id}
+                onClick={() => loadClo(selStudent.stid, c.course_id)}
                 style={{ padding:'5px 14px', fontSize:12, borderRadius:20, cursor:'pointer',
-                  border:'1px solid', background:mode===k?'#1a1a18':'#fff',
-                  color:mode===k?'#fff':'#555', borderColor:mode===k?'#1a1a18':'#e0ddd6' }}>
-                {l}
+                  border:'1px solid',
+                  background: selCourse===c.course_id ? '#1a1a18' : '#fff',
+                  color:      selCourse===c.course_id ? '#fff' : '#555',
+                  borderColor:selCourse===c.course_id ? '#1a1a18' : '#e0ddd6' }}>
+                {c.course_id}
+                {c.course_name && <span style={{ fontSize:10, opacity:.6, marginLeft:4 }}>{c.course_name}</span>}
               </button>
             ))}
+            {studentCourses.length === 0 && <p style={muted}>ยังไม่มีข้อมูลคะแนน</p>}
           </div>
-          {mode==='plo' && plo.map(p => (
-            <div key={p.pid} style={{ marginBottom:12 }}>
-              <div style={{ display:'flex', justifyContent:'space-between', marginBottom:3 }}>
-                <span style={{ fontSize:13, fontWeight:500 }}>PLO {p.plo_id}</span>
-                <div style={{ display:'flex', gap:8, alignItems:'center' }}>
-                  <span style={{ fontSize:12, color:'#888' }}>CLO {p.passed_clo}/{p.total_clo}</span>
-                  <span style={{ fontSize:13, fontWeight:500, color:p.is_passed?'#2a7d4f':'#b71c1c' }}>
-                    {Math.round(p.plo_pct)}%
-                  </span>
-                  <span style={{ fontSize:11, padding:'2px 8px', borderRadius:20,
-                    background:p.is_passed?'#e6f4e8':'#fdecea', color:p.is_passed?'#2a7d4f':'#b71c1c' }}>
-                    {p.is_passed?'✓':'✗'}
-                  </span>
-                </div>
-              </div>
-              <ProgBar pct={p.plo_pct} target={p.target_pct} pass={p.is_passed}/>
-            </div>
-          ))}
-          {mode==='clo' && (<>
-            <div style={{ display:'flex', flexWrap:'wrap', gap:6, marginBottom:12 }}>
-              {Object.values(byCourse).map(c => (
-                <button key={c.course_id} onClick={() => setCloCourse(c.course_id)}
-                  style={{ padding:'4px 12px', fontSize:12, borderRadius:20, cursor:'pointer',
-                    border:'1px solid', background:cloCourse===c.course_id?'#1a1a18':'#fff',
-                    color:cloCourse===c.course_id?'#fff':'#555',
-                    borderColor:cloCourse===c.course_id?'#1a1a18':'#e0ddd6' }}>
-                  {c.course_id}
-                </button>
-              ))}
-            </div>
-            {cloCourse
-              ? <CLOScorePanel course_id={cloCourse} stid={student.stid}/>
-              : <p style={muted}>เลือกวิชาเพื่อดู CLO</p>}
-          </>)}
+
+          {/* CLO Progress Bars */}
+          {cloLoading && <p style={muted}>กำลังโหลด…</p>}
+          {cloData && !cloLoading && (
+            <CLOProgressView
+              data={cloData}
+              stid={selStudent.stid}
+              courseId={selCourse}
+              onCloDetailSaved={() => loadClo(selStudent.stid, selCourse)}
+            />
+          )}
+          {!selCourse && !cloLoading && studentCourses.length > 0 && (
+            <p style={muted}>เลือกวิชาเพื่อดู CLO</p>
+          )}
         </Card>
       </div>
     )
   }
+
+  // ── Student list ──
   return (
-    <Card title="รายชื่อนักศึกษา">
-      <table style={tbl}>
-        <thead><tr>{['รหัส','ชื่อ','หลักสูตร','ปีเข้า','วิชา',''].map(h => <th key={h} style={th}>{h}</th>)}</tr></thead>
-        <tbody>
-          {students.map(s => (
-            <tr key={s.stid} style={{ borderBottom:'1px solid #f0ede4' }}>
-              <td style={td}>{s.stid}</td><td style={td}>{s.st_name}</td>
-              <td style={td}>{s.cud_name}</td><td style={td}>{s.intake_year}</td>
-              <td style={td}>{s.courses_registered}</td>
-              <td style={td}><button onClick={() => view(s.stid)} style={aBtn}>ดู PLO</button></td>
-            </tr>
+    <div>
+      {/* Filters */}
+      <Card title="ตัวกรอง">
+        <div style={{ display:'flex', gap:12, flexWrap:'wrap', alignItems:'flex-end' }}>
+          <div style={{ flex:'1 1 180px' }}>
+            <label style={lbl}>หลักสูตร</label>
+            <select style={sel2} value={filterCurr} onChange={e => setFilterCurr(e.target.value)}>
+              <option value="">ทั้งหมด</option>
+              {curricula.map(c => <option key={c} value={c}>{c}</option>)}
+            </select>
+          </div>
+          <div style={{ flex:'1 1 140px' }}>
+            <label style={lbl}>ปีเข้า (รุ่น)</label>
+            <select style={sel2} value={filterYear} onChange={e => setFilterYear(e.target.value)}>
+              <option value="">ทั้งหมด</option>
+              {intakeYears.map(y => <option key={y} value={y}>รุ่น {y}</option>)}
+            </select>
+          </div>
+          {(filterCurr || filterYear) && (
+            <button onClick={() => { setFilterCurr(''); setFilterYear('') }}
+              style={{ ...aBtn, background:'#f4f2ec', color:'#888', borderColor:'#e0ddd6', padding:'8px 12px' }}>
+              ล้างตัวกรอง
+            </button>
+          )}
+          <span style={{ fontSize:12, color:'#aaa', marginLeft:'auto' }}>แสดง {filtered.length} / {students.length} คน</span>
+        </div>
+      </Card>
+
+      <Card title="รายชื่อนักศึกษา">
+        <table style={tbl}>
+          <thead><tr>{['รหัส','ชื่อ','หลักสูตร','ปีเข้า','วิชา',''].map(h => <th key={h} style={th}>{h}</th>)}</tr></thead>
+          <tbody>
+            {filtered.map(s => (
+              <tr key={s.stid} style={{ borderBottom:'1px solid #f0ede4' }}>
+                <td style={td}>{s.stid}</td>
+                <td style={td}>{s.st_name}</td>
+                <td style={td}><span style={{ fontSize:11 }}>{s.cud_name}</span></td>
+                <td style={td}>{s.intake_year}</td>
+                <td style={td}>{s.courses_registered}</td>
+                <td style={td}>
+                  <button onClick={() => viewStudent(s)} style={aBtn}>ดู CLO</button>
+                </td>
+              </tr>
+            ))}
+            {filtered.length === 0 && (
+              <tr><td colSpan={6} style={{ padding:'16px', textAlign:'center', color:'#aaa', fontSize:13 }}>ไม่พบนักศึกษา</td></tr>
+            )}
+          </tbody>
+        </table>
+      </Card>
+    </div>
+  )
+}
+
+// ── CLO Progress View (like PLO bars) ────────────────────────────
+function CLOProgressView({ data, stid, courseId, onCloDetailSaved }) {
+  const { detail, cloMap } = data
+  const [editingCc, setEditingCc]   = useState(null)   // cc_id being edited
+  const [editText, setEditText]     = useState('')
+  const [localMeta, setLocalMeta]   = useState(cloMap) // local copy for optimistic update
+  const [savingCc, setSavingCc]     = useState(null)
+
+  // Build: { clo_id: { pct, parts:[{title,given,max,pct}] } }
+  const byClo = {}
+  for (const row of detail) {
+    if (row.stid !== stid) continue
+    if (!byClo[row.clo_id]) byClo[row.clo_id] = { parts:[] }
+    byClo[row.clo_id].parts.push({
+      title: row.component_title,
+      given: Number(row.score_given || 0),
+      max:   Number(row.max_score   || 0),
+      pct:   Number(row.component_pct || 0)
+    })
+  }
+  // compute CLO % per CLO
+  for (const [cid, clo] of Object.entries(byClo)) {
+    const raw = clo.parts.reduce((s, p) => s + p.given, 0)
+    const max = clo.parts.reduce((s, p) => s + p.max,   0)
+    clo.pct   = max > 0 ? Math.round(raw / max * 100) : 0
+  }
+
+  const allCloIds = [...new Set(detail.filter(r => r.stid === stid).map(r => r.clo_id))].sort((a,b)=>a-b)
+
+  if (allCloIds.length === 0) return <p style={muted}>ยังไม่มีคะแนนในเทอมที่เลือก</p>
+
+  const saveCloDetail = async cc_id => {
+    if (!editText.trim()) return
+    setSavingCc(cc_id)
+    try {
+      await api.put(`/curriculum/courses/clo/${cc_id}`, { clo_detail: editText.trim() })
+      setLocalMeta(m => ({ ...m, [editingCc_id(cc_id)]: { ...m[editingCc_id(cc_id)], clo_detail: editText.trim() } }))
+      setEditingCc(null)
+      onCloDetailSaved()
+    } catch (e) { alert(e.message) }
+    setSavingCc(null)
+  }
+
+  // helper: find clo_id from cc_id
+  const editingCc_id = cc_id => {
+    for (const [cid, meta] of Object.entries(localMeta)) {
+      if (meta.cc_id === cc_id) return cid
+    }
+    return null
+  }
+
+  return (
+    <div>
+      {allCloIds.map(clo_id => {
+        const clo   = byClo[clo_id] || { pct:0, parts:[] }
+        const meta  = localMeta[clo_id] || {}
+        const cc_id = meta.cc_id
+        const detail_text = meta.clo_detail || ''
+        const pass  = clo.pct >= 60
+
+        return (
+          <div key={clo_id} style={{ marginBottom:18, paddingBottom:16, borderBottom:'1px solid #f0ede4' }}>
+            {/* CLO header */}
+            <div style={{ display:'flex', justifyContent:'space-between', alignItems:'flex-start', marginBottom:6 }}>
+              <div style={{ flex:1, marginRight:12 }}>
+                <span style={{ fontSize:13, fontWeight:600 }}>CLO {clo_id}</span>
+                {detail_text
+                  ? <span style={{ fontSize:12, color:'#555', marginLeft:8 }}>{detail_text}</span>
+                  : <span style={{ fontSize:11, color:'#bbb', marginLeft:8, fontStyle:'italic' }}>ยังไม่มีรายละเอียด</span>}
+                {cc_id && (
+                  <button onClick={() => { setEditingCc(cc_id); setEditText(detail_text) }}
+                    style={{ background:'none', border:'none', cursor:'pointer', color:'#aaa',
+                      fontSize:12, marginLeft:6, padding:'0 4px' }} title="แก้ไขรายละเอียด CLO">
+                    ✎
+                  </button>
+                )}
+              </div>
+              <div style={{ display:'flex', gap:8, alignItems:'center', flexShrink:0 }}>
+                <span style={{ fontSize:13, fontWeight:600, color:pass?'#2a7d4f':'#b71c1c' }}>
+                  {clo.pct}%
+                </span>
+                <span style={{ fontSize:11, padding:'2px 8px', borderRadius:20,
+                  background:pass?'#e6f4e8':'#fdecea', color:pass?'#2a7d4f':'#b71c1c' }}>
+                  {pass ? '✓ ผ่าน' : '✗ ไม่ผ่าน'}
+                </span>
+              </div>
+            </div>
+
+            {/* Inline edit for CLO detail */}
+            {editingCc === cc_id && (
+              <div style={{ display:'flex', gap:8, marginBottom:8, alignItems:'center' }}>
+                <input
+                  style={{ flex:1, padding:'6px 10px', fontSize:12, border:'1px solid #e0ddd6',
+                    borderRadius:8, background:'#fafaf8', outline:'none' }}
+                  value={editText}
+                  onChange={e => setEditText(e.target.value)}
+                  onKeyDown={e => e.key==='Enter' && saveCloDetail(cc_id)}
+                  placeholder="ระบุรายละเอียดของ CLO นี้…"
+                  autoFocus/>
+                <button onClick={() => saveCloDetail(cc_id)} disabled={savingCc===cc_id}
+                  style={{ padding:'6px 12px', fontSize:12, borderRadius:8, cursor:'pointer',
+                    background:'#1a1a18', color:'#fff', border:'none' }}>
+                  {savingCc===cc_id ? '…' : 'บันทึก'}
+                </button>
+                <button onClick={() => setEditingCc(null)}
+                  style={{ padding:'6px 10px', fontSize:12, borderRadius:8, cursor:'pointer',
+                    background:'none', border:'1px solid #e0ddd6', color:'#888' }}>
+                  ยกเลิก
+                </button>
+              </div>
+            )}
+
+            {/* Progress bar */}
+            <ProgBar pct={clo.pct} target={60} pass={pass}/>
+
+            {/* Sub-items: score components */}
+            {clo.parts.length > 0 && (
+              <div style={{ marginTop:8, paddingLeft:10, borderLeft:'2px solid #eae8e0' }}>
+                {clo.parts.map((p, i) => (
+                  <div key={i} style={{ display:'flex', alignItems:'center', gap:8,
+                    padding:'3px 0', fontSize:12 }}>
+                    <span style={{ minWidth:130, color:'#555', flexShrink:0 }}>{p.title}</span>
+                    <span style={{ color:'#aaa', minWidth:52, flexShrink:0 }}>
+                      {p.given}/{p.max}
+                    </span>
+                    <div style={{ flex:1, height:4, background:'#eae8e0', borderRadius:3, overflow:'hidden' }}>
+                      <div style={{ height:'100%', width:`${p.pct}%`, borderRadius:3,
+                        background: p.pct>=60?'#2a7d4f':p.pct>=42?'#e8a020':'#d44' }}/>
+                    </div>
+                    <span style={{ color:'#555', minWidth:34, textAlign:'right', flexShrink:0 }}>
+                      {p.pct}%
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+// ── 3b. CLO Management Tab ─────────────────────────────────────
+function CloManagementTab() {
+  const [semester, setSemester] = useState('')
+  const [courses, setCourses]   = useState([])
+  const [selCourse, setSelCourse] = useState(null)
+  const [clos, setClos]         = useState([])
+  const [newClo, setNewClo]     = useState('')
+  const [editCc, setEditCc]     = useState(null)
+  const [editText, setEditText] = useState('')
+  const [msg, setMsg]           = useState('')
+
+  const loadCourses = async sem => {
+    setSemester(sem); setSelCourse(null); setClos([])
+    if (!sem) return
+    const r = await api.get(`/curriculum/teacher/courses?semester=${encodeURIComponent(sem)}`)
+    setCourses(r)
+  }
+  const pickCourse = async c => {
+    setSelCourse(c); setClos([]); setMsg('')
+    const r = await api.get(`/curriculum/courses/${c.course_id}/clo`)
+    setClos(r)
+  }
+  const addClo = async () => {
+    if (!newClo.trim()) return
+    try {
+      await api.post(`/curriculum/courses/${selCourse.course_id}/clo`, { clo_detail: newClo.trim() })
+      setNewClo(''); setMsg('เพิ่ม CLO สำเร็จ')
+      const r = await api.get(`/curriculum/courses/${selCourse.course_id}/clo`)
+      setClos(r)
+    } catch (e) { setMsg(e.message) }
+  }
+  const saveClo = async cc_id => {
+    try {
+      await api.put(`/curriculum/courses/clo/${cc_id}`, { clo_detail: editText.trim() })
+      setEditCc(null); setMsg('แก้ไข CLO สำเร็จ')
+      const r = await api.get(`/curriculum/courses/${selCourse.course_id}/clo`)
+      setClos(r)
+    } catch (e) { setMsg(e.message) }
+  }
+  const delClo = async cc_id => {
+    if (!window.confirm('ลบ CLO นี้?')) return
+    try {
+      await api.delete(`/curriculum/courses/clo/${cc_id}`)
+      setMsg('ลบ CLO สำเร็จ')
+      const r = await api.get(`/curriculum/courses/${selCourse.course_id}/clo`)
+      setClos(r)
+    } catch (e) { setMsg(e.message) }
+  }
+
+  return (
+    <div>
+      <Card title="เลือกเทอมและวิชา">
+        <div style={{ marginBottom:10 }}>
+          <label style={lbl}>เทอม</label>
+          <SemesterPicker value={semester} onChange={loadCourses}/>
+        </div>
+        {semester && courses.length > 0 && (
+          <div>
+            <label style={lbl}>วิชา</label>
+            <div style={{ display:'flex', flexWrap:'wrap', gap:6 }}>
+              {courses.map(c => (
+                <button key={c.course_id} onClick={() => pickCourse(c)}
+                  style={{ padding:'6px 12px', fontSize:12, borderRadius:8, cursor:'pointer',
+                    border:'1px solid', background:selCourse?.course_id===c.course_id?'#1a1a18':'#fff',
+                    color:selCourse?.course_id===c.course_id?'#fff':'#333',
+                    borderColor:selCourse?.course_id===c.course_id?'#1a1a18':'#e0ddd6' }}>
+                  {c.course_id}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+        {semester && courses.length === 0 && <p style={muted}>ไม่พบวิชาในเทอมนี้</p>}
+      </Card>
+
+      {selCourse && (
+        <Card title={`CLO ของวิชา ${selCourse.course_id} — ${selCourse.course_name}`}>
+          {msg && <MsgBox msg={msg}/>}
+          {clos.length === 0 && <p style={muted}>ยังไม่มี CLO — เพิ่มด้านล่าง</p>}
+          {clos.map(c => (
+            <div key={c.cc_id} style={{ display:'flex', alignItems:'flex-start', gap:10,
+              padding:'10px 0', borderBottom:'1px solid #f0ede4' }}>
+              <div style={{ width:28, height:28, borderRadius:6, background:'#1a1a18',
+                color:'#fff', display:'flex', alignItems:'center', justifyContent:'center',
+                fontSize:12, fontWeight:600, flexShrink:0 }}>
+                {c.clo_id}
+              </div>
+              <div style={{ flex:1 }}>
+                {editCc === c.cc_id
+                  ? <div style={{ display:'flex', gap:6, alignItems:'center' }}>
+                      <input style={{ flex:1, ...sel2 }} value={editText}
+                        onChange={e => setEditText(e.target.value)}
+                        onKeyDown={e => e.key==='Enter' && saveClo(c.cc_id)}
+                        autoFocus/>
+                      <button onClick={() => saveClo(c.cc_id)} style={{ ...aBtn, padding:'6px 12px' }}>บันทึก</button>
+                      <button onClick={() => setEditCc(null)}
+                        style={{ ...aBtn, background:'#f4f2ec', color:'#1a1a18', border:'1px solid #e0ddd6', padding:'6px 10px' }}>ยกเลิก</button>
+                    </div>
+                  : <p style={{ margin:0, fontSize:13 }}>{c.clo_detail || <em style={{ color:'#bbb' }}>ยังไม่มีรายละเอียด</em>}</p>}
+                {c.plo_links?.length > 0 && (
+                  <div style={{ marginTop:4, display:'flex', gap:4, flexWrap:'wrap' }}>
+                    {c.plo_links.map(p => (
+                      <span key={p.pid} style={{ fontSize:10, padding:'1px 6px', borderRadius:20,
+                        background:'#e8f0ff', color:'#334' }}>PLO{p.plo_id}</span>
+                    ))}
+                  </div>
+                )}
+              </div>
+              {editCc !== c.cc_id && (
+                <div style={{ display:'flex', gap:4, flexShrink:0 }}>
+                  <button onClick={() => { setEditCc(c.cc_id); setEditText(c.clo_detail||'') }} style={aBtn}>แก้ไข</button>
+                  <button onClick={() => delClo(c.cc_id)}
+                    style={{ ...aBtn, background:'#fdecea', color:'#b71c1c', borderColor:'#f5c6c6' }}>ลบ</button>
+                </div>
+              )}
+            </div>
           ))}
-        </tbody>
-      </table>
-    </Card>
+
+          <div style={{ display:'flex', gap:8, marginTop:14, alignItems:'center' }}>
+            <input style={{ flex:1, ...sel2 }} value={newClo} onChange={e => setNewClo(e.target.value)}
+              onKeyDown={e => e.key==='Enter' && addClo()}
+              placeholder="รายละเอียด CLO ข้อใหม่…"/>
+            <button onClick={addClo} style={{ ...aBtn, padding:'8px 16px', whiteSpace:'nowrap' }}>+ เพิ่ม CLO</button>
+          </div>
+        </Card>
+      )}
+    </div>
   )
 }
 

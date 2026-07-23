@@ -11,6 +11,7 @@ const btn = { width:'100%',padding:'11px',fontSize:14,fontWeight:500,
 function redirect(role) {
   if (role==='teacher') return '/teacher'
   if (role==='curriculum_manager') return '/manager'
+  if (role==='academic_affairs') return '/academic'
   return '/student'
 }
 
@@ -58,7 +59,7 @@ export function RegisterPage() {
   const ROLES = [
     { key:'student',           label:'👨‍🎓 นักศึกษา' },
     { key:'teacher',           label:'👩‍🏫 อาจารย์' },
-    { key:'curriculum_manager',label:'🏛️ ผู้บริหารหลักสูตร' },
+    { key:'curriculum_manager',label:'🏛️ ผู้รับผิดชอบหลักสูตร' },
   ]
   const [role, setRole]           = useState('student')
   const [lookupDone, setLookup]   = useState(false)
@@ -207,7 +208,7 @@ export function RegisterPage() {
           <form onSubmit={handle}>
             <div style={{background:'#f0f7ef',border:'1px solid #a8d5b0',borderRadius:8,
               padding:'10px 12px',marginBottom:14,fontSize:12,color:'#2a6b35'}}>
-              ผู้บริหารหลักสูตร มีสิทธิ์สร้างและจัดการหลักสูตร PLO และรายวิชา
+              ผู้รับผิดชอบหลักสูตร มีสิทธิ์สร้างและจัดการหลักสูตร PLO และรายวิชา
             </div>
             <Row label="ชื่อ-นามสกุล">
               <input style={inp} value={form.manager_name} required onChange={f('manager_name')}/>
@@ -226,7 +227,7 @@ export function RegisterPage() {
               <input style={inp} type="password" value={form.confirmPassword} required onChange={f('confirmPassword')}/>
             </Row>
             <button style={{...btn,marginTop:16,opacity:loading?.6:1,background:'#4a6741'}} disabled={loading}>
-              {loading?'กำลังสร้างบัญชี…':'ลงทะเบียนผู้บริหารหลักสูตร'}
+              {loading?'กำลังสร้างบัญชี…':'ลงทะเบียนผู้รับผิดชอบหลักสูตร'}
             </button>
             <p style={foot}>มีบัญชีแล้ว? <Link to="/login" style={{color:'#1a1a18',fontWeight:500}}>เข้าสู่ระบบ</Link></p>
           </form>
